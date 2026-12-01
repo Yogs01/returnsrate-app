@@ -184,6 +184,11 @@ function buildPeriodTable(data) {
   const { lastMonth: lm, last3Months: t3, last12Months: t12 } = data;
   const cols = [lm, t3, t12];
 
+  // Show the month range under each column header, e.g. "Aug–Oct '26"
+  const fmtYM = ym => { const [y, m] = ym.split('-'); return new Date(+y, +m - 1, 1).toLocaleString('en-US', { month: 'short' }) + " '" + y.slice(2); };
+  const range = p => { const ms = (p?.months || []).slice().sort(); if (!ms.length) return ''; return ms.length === 1 ? fmtYM(ms[0]) : fmtYM(ms[0]) + '–' + fmtYM(ms[ms.length - 1]); };
+  [['lmLabel', lm], ['t3Label', t3], ['t12Label', t12]].forEach(([id, p]) => { const el = document.getElementById(id); if (el) el.textContent = range(p); });
+
   // Collect all disposition names (unsellable only) across all periods
   const dispNames = [];
   const seen = new Set();

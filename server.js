@@ -1058,6 +1058,7 @@ app.get('/api/period-stats', (req, res) => {
     `).all(...om);
 
     return {
+      months: om,
       orders_units,
       returns_total: ret?.total || 0,
       sellable:      ret?.sellable || 0,
@@ -1068,8 +1069,10 @@ app.get('/api/period-stats', (req, res) => {
 
   const result = {
     lastMonth:    calc(oMonths.slice(0, 1)),
-    last3Months:  calc(oMonths.slice(0, 3)),
-    last12Months: calc(oMonths.slice(0, 12)),
+    // 3 Months and 12 Months skip the latest month: its returns are still
+    // coming in and would make the return rate look artificially low.
+    last3Months:  calc(oMonths.slice(1, 4)),
+    last12Months: calc(oMonths.slice(1, 13)),
   };
   _periodStatsCache = result;
   res.json(result);
