@@ -165,6 +165,7 @@ const BRAND_ALIASES = {
   "muck boot":                       "Muck",
   "cat footwear":                    "CAT Footwear",
   "cat":                             "CAT Footwear",
+  "men's bondi 9":                   "HOKA",
   "fjällräven":                      "Fjallraven",
   // Ariat fragments — Amazon CSV sometimes stores model/line as brand
   "ariat":                           "Ariat",
@@ -574,27 +575,33 @@ function runBrandFix() {
   // '[object Object]' = ExcelJS returned a hyperlink cell as an object before fix
   // Uses the full brand lookup (ASIN history, product name, SKU prefix, new-brand pattern)
   loadBrandMaps();
+  // "Men's" / "Women's" / "Unknown" are leftovers from old imports, not brands
+  const BAD = `('', '-', '0', '#N/A', '[object Object]', 'Unknown', 'Men''s', 'Women''s')`;
   const emptyOrders = db.prepare(`
-    SELECT id, product_name, asin, sku FROM orders
-    WHERE (brand IS NULL OR brand IN ('', '-', '0', '#N/A', '[object Object]'))
+    SELECT id, product_name, asin, sku, brand FROM orders
+    WHERE (brand IS NULL OR brand IN ${BAD})
   `).all();
   let fixedOrders = 0;
   db.transaction(() => {
     for (const row of emptyOrders) {
       const brand = resolveBrand('', row.product_name, row.asin, row.sku);
+      // No brand found: clear junk values so they don't show up as a "brand"
+      // ('[object Object]' is left for the pattern patches below)
       if (brand) { updateOrders.run(brand, row.id); fixedOrders++; }
+      else if (["Men's", "Women's", 'Unknown'].includes(row.brand)) updateOrders.run('', row.id);
     }
   })();
 
   const emptyRets = db.prepare(`
-    SELECT id, product_name, asin, sku FROM returns
-    WHERE (brand IS NULL OR brand IN ('', '-', '0', '#N/A', '[object Object]'))
+    SELECT id, product_name, asin, sku, brand FROM returns
+    WHERE (brand IS NULL OR brand IN ${BAD})
   `).all();
   let fixedReturns = 0;
   db.transaction(() => {
     for (const row of emptyRets) {
       const brand = resolveBrand('', row.product_name, row.asin, row.sku);
       if (brand) { updateRets.run(brand, row.id); fixedReturns++; }
+      else if (["Men's", "Women's", 'Unknown'].includes(row.brand)) updateRets.run('', row.id);
     }
   })();
 
@@ -670,7 +677,7 @@ function runBrandFix() {
 // Raw Amazon reports have no Brand column. Besides reading the brand from the
 // product name, we reuse brands already known for the same ASIN, and the brand
 // most used for the same SKU prefix (e.g. "VION_..." -> Vionic).
-const INVALID_BRANDS = new Set(['', '-', '0', '#N/A', 'N/A', '[object Object]', 'Unknown']);
+const INVALID_BRANDS = new Set(['', '-', '0', '#N/A', 'N/A', '[object Object]', 'Unknown', "Men's", "Women's"]);
 let _brandMaps = null;
 function isValidBrand(b) { return b && !INVALID_BRANDS.has(String(b).trim()); }
 function skuPrefix(sku) {
@@ -711,8 +718,10 @@ function resolveBrand(rawBrand, productName, asin, sku) {
          || aliasAtStart(productName)
          || maps.prefix[skuPrefix(sku)]
          || brandBeforeGender(productName)
+         || (/\btarghee\b/i.test(productName || '') ? 'KEEN' : '')
          || '';
-  return b ? canonicalizeBrand(b) : '';
+  const c = b ? canonicalizeBrand(b) : '';
+  return isValidBrand(c) ? c : '';   // never return junk like "Men's"
 }
 // Product names starting with an alias spelling: "47 Brand MLB..." -> "47", "CAT Mae Botas..." -> "CAT Footwear"
 function aliasAtStart(productName) {
@@ -1471,7 +1480,8 @@ app.get('/api/filters', (req, res) => {
     }
     const reasons = db.prepare(`SELECT DISTINCT reason FROM returns WHERE reason != '' ORDER BY reason`).all().map(r => r.reason);
     const brands = db.prepare(`SELECT DISTINCT brand FROM orders WHERE brand != '' AND brand != '-' AND brand != '0' AND brand != '[object Object]' ORDER BY brand`).all().map(r => r.brand);
-    const months = db.prepare(`SELECT DISTINCT return_month FROM returns WHERE return_month != '' ORDER BY return_month DESC`).all().map(r => r.return_month);
+    // Newest month first (by date, not alphabetically)
+    const months = db.prepare(`SELECT return_month FROM returns WHERE return_month != '' GROUP BY return_month ORDER BY MAX(return_date) DESC`).all().map(r => r.return_month);
     const dispositions = db.prepare(`SELECT DISTINCT disposition FROM returns WHERE disposition != '' ORDER BY disposition`).all().map(r => r.disposition);
     const orderMonths = db.prepare(`
       SELECT strftime('%Y-%m', purchase_date) as month
