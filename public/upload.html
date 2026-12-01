@@ -105,7 +105,7 @@
             <input type="file" id="returnsInput" accept=".xlsx,.xls,.csv,.txt,.tsv" style="display:none" onchange="handleFile('returns', this.files[0])" />
             <svg width="36" height="36" fill="none" stroke="#e53e3e" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"/></svg>
             <div class="upload-title" id="returnsDrop">Drop returns file or click to browse</div>
-            <div class="upload-sub">File with "Return Raw" sheet · .xlsx</div>
+            <div class="upload-sub">Amazon FBA Customer Returns report as downloaded (.csv) · or Excel with "Return Raw" sheet</div>
           </div>
           <div id="returnsInfo" style="display:none;margin-top:12px;padding:10px 12px;background:#fff5f5;border-radius:8px;font-size:13px">
             <div id="returnsFileName" style="font-weight:600;margin-bottom:2px"></div>
@@ -131,8 +131,8 @@
           <div class="instruction-step">
             <div class="step-num" style="background:#e53e3e">2</div>
             <div class="step-content">
-              <div class="step-title">Download as .xlsx and upload here</div>
-              <div class="step-desc">Must contain a "Return Raw" sheet. Duplicates are skipped automatically.</div>
+              <div class="step-title">Upload the .csv file as is (start of business to today)</div>
+              <div class="step-desc">No Excel cleanup needed. A full-history file replaces the returns in the app, so status changes are picked up and nothing is counted twice. Exact duplicate rows are removed; each returned unit is counted once.</div>
             </div>
           </div>
         </div>
@@ -261,6 +261,9 @@ async function pollJob(type, jobId, mode) {
           document.getElementById(type + 'Alert').innerHTML = `
             <div class="alert alert-success">
               ${modeLabel} <strong>${type === 'orders' ? 'Orders' : 'Returns'}!</strong><br>
+              ${job.returnsMode === 'full'
+                ? `Full return history loaded (from ${job.fileFrom}): <strong>${(job.returnsAfter||0).toLocaleString()}</strong> returns in the app (was ${(job.returnsBefore||0).toLocaleString()}, <strong>${(job.returnsNew >= 0 ? '+' : '') + (job.returnsNew||0).toLocaleString()}</strong>)<br>`
+                : ''}
               <strong>${(added||0).toLocaleString()}</strong> rows added
               ${type === 'orders' && job.ordersUpdated ? ` · <strong>${job.ordersUpdated.toLocaleString()}</strong> status updates` : ''}
               · ${(skipped||0).toLocaleString()} already up to date

@@ -113,15 +113,17 @@ const _insertOrderStmt = db.prepare(`
 const insertOrder = { run: rec => _insertOrderStmt.run({ last_updated: '', ...rec }) };
 
 // Insert returns
-const insertReturn = db.prepare(`
+try { db.exec(`ALTER TABLE returns ADD COLUMN license_plate TEXT DEFAULT ''`); } catch(e) {}
+const _insertReturnStmt = db.prepare(`
   INSERT OR IGNORE INTO returns
   (purchase_month, purchase_date, return_month, return_year, return_date, return_week,
    order_id, sku, asin, fnsku, product_name, quantity, disposition, reason, status,
-   gender, brand, customer_comments, row_hash)
+   gender, brand, customer_comments, license_plate, row_hash)
   VALUES (@purchase_month, @purchase_date, @return_date_parsed, @return_year, @return_date, @return_week,
    @order_id, @sku, @asin, @fnsku, @product_name, @quantity, @disposition, @reason, @status,
-   @gender, @brand, @customer_comments, @row_hash)
+   @gender, @brand, @customer_comments, @license_plate, @row_hash)
 `);
+const insertReturn = { run: rec => _insertReturnStmt.run({ license_plate: '', ...rec }) };
 
 // One canonical spelling per brand — no duplicates.
 // All case variants (SOREL / sorel / Sorel) are normalised to this form via canonicalizeBrand().
@@ -807,26 +809,53 @@ function upsertOrder(rec) {
 
 // Read a tab-delimited (Amazon .txt report) or comma-delimited text file in batches.
 // Order files have same-SKU lines of one order combined first (see mergeOrderLines).
-function processTextFileBatched(filePath, batchSize, batchCallback, isOrderFile) {
-  let text = fs.readFileSync(filePath, 'utf8');
+// Amazon reports come as UTF-8 or Windows-1252 (e.g. ’ saved as byte 0x92).
+function readTextFile(filePath) {
+  const buf = fs.readFileSync(filePath);
+  let text;
+  try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+  catch (_) { text = new TextDecoder('windows-1252').decode(buf); }
   if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  return text;
+}
+
+// RFC-4180 CSV parser: quoted fields, escaped "" quotes, commas/newlines inside quotes.
+function parseCsv(text) {
+  const out = []; let row = [], field = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) {
+      if (c === '"') { if (text[i + 1] === '"') { field += '"'; i++; } else q = false; }
+      else field += c;
+    } else if (c === '"') q = true;
+    else if (c === ',') { row.push(field); field = ''; }
+    else if (c === '\n' || c === '\r') {
+      if (c === '\r' && text[i + 1] === '\n') i++;
+      row.push(field); field = '';
+      if (row.length > 1 || row[0] !== '') out.push(row);
+      row = [];
+    } else field += c;
+  }
+  if (field !== '' || row.length) { row.push(field); out.push(row); }
+  return out;
+}
+
+function processTextFileBatched(filePath, batchSize, batchCallback, isOrderFile) {
+  const text = readTextFile(filePath);
   const firstLine = text.slice(0, text.indexOf('\n') === -1 ? text.length : text.indexOf('\n'));
-  let rows;
-  if (firstLine.includes('\t')) {
-    const lines = text.split(/\r?\n/);
-    const headers = lines[0].split('\t').map(h => h.trim());
-    rows = [];
-    for (let i = 1; i < lines.length; i++) {
-      if (!lines[i].trim()) continue;
-      const cells = lines[i].split('\t');
+  let rows = [];
+  const toObjects = (table) => {
+    const headers = table[0].map(h => h.trim());
+    for (let i = 1; i < table.length; i++) {
+      const cells = table[i];
+      if (!cells.some(c => c && c.trim())) continue;
       const obj = {};
       headers.forEach((h, j) => { obj[h] = (cells[j] || '').trim(); });
       rows.push(obj);
     }
-  } else {
-    const wb = XLSX.read(text, { type: 'string', raw: true });
-    rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '', raw: false });
-  }
+  };
+  if (firstLine.includes('\t')) toObjects(text.split(/\r?\n/).map(l => l.split('\t')));
+  else toObjects(parseCsv(text));
   const readCount = rows.length;
   const cols = Object.keys(rows[0] || {}).map(k => k.toLowerCase());
   const looksLikeOrders = cols.includes('amazon-order-id') && !cols.includes('return-date');
@@ -850,10 +879,15 @@ function buildReturnRecord(row) {
   const rd = parseDate(row['Return Date2'] || row['Return Date'] || row['return-date']);
   const pd = parseDate(row['Purchase Date'] || '');
   // Derive return_month and return_year from date if not explicitly in the file (Amazon CSV format)
-  const rdObj = rd ? new Date(rd + 'T00:00:00') : null;
-  const derivedMonth = rdObj ? rdObj.toLocaleString('en-US', { month: 'long', year: 'numeric' }) : '';
+  const rdObj = rd && /^\d{4}-\d{2}-\d{2}$/.test(rd) ? new Date(rd + 'T00:00:00') : null;
+  // Same "December-2026" format as the Excel file, so month filters don't split in two
+  const derivedMonth = rdObj ? rdObj.toLocaleString('en-US', { month: 'long' }) + '-' + rdObj.getFullYear() : '';
   const derivedYear  = rdObj ? String(rdObj.getFullYear()) : '';
   const reason = String(row['Reason'] || row['reason'] || '').trim();
+  const lpn = String(row['License-plate-number'] || row['license-plate-number'] || '').trim();
+  const orderId = String(row['Order ID'] || row['order-id'] || '').trim();
+  const asin = String(row['ASIN'] || row['asin'] || '').trim();
+  const sku = String(row['SKU'] || row['sku'] || '').trim();
   return {
     purchase_month:     String(row['Purchase Month'] || '').trim(),
     purchase_date:      pd,
@@ -874,7 +908,10 @@ function buildReturnRecord(row) {
     brand:              resolveBrand(row['Brand'] || row['brand'], row['Product Name'] || row['product-name'],
                                      row['ASIN'] || row['asin'], row['SKU'] || row['sku']),
     customer_comments:  String(row['Customer-comments'] || row['customer-comments'] || '').trim(),
-    row_hash:           hash(String(row['Order ID'] || row['order-id'] || '').trim(), String(row['ASIN'] || row['asin'] || '').trim(), rd || '', reason),
+    license_plate:      lpn,
+    // Each returned unit has its own license plate number, so multi-unit returns on
+    // one order/day/reason stay separate. Rows without an LPN fall back to the SKU.
+    row_hash:           hash(orderId, asin, rd || '', reason, lpn || ('sku:' + sku)),
   };
 }
 
@@ -960,21 +997,32 @@ async function processFileAsync(filePath, dataType, uploadedBy, filename, jobId)
     // Raw Amazon report (.txt / .tsv / .csv): no cleaning in Excel needed
     if (!isSpreadsheetFile(filePath)) {
       let ordersAdded = 0, ordersUpdated = 0, ordersSkipped = 0, returnsAdded = 0, returnsSkipped = 0;
-      let isReturn = dataType === 'returns' ? true : dataType === 'orders' ? false : null;
+      // Decide from the file's columns, so a file dropped in the wrong box still imports correctly
+      let isReturn = null;
       const unknown = {};
+      const returnRecs = new Map(); let returnDups = 0;
       let rowsSeen = 0;
       const total = processTextFileBatched(filePath, 3000, (batch) => {
         if (isReturn === null) {
           const cols = Object.keys(batch[0] || {}).map(k => k.toLowerCase());
-          isReturn = cols.includes('return-date') || cols.includes('detailed-disposition');
+          isReturn = cols.includes('return-date') || cols.includes('detailed-disposition')
+            || (!cols.includes('amazon-order-id') && dataType === 'returns');
+        }
+        if (isReturn) {
+          for (const row of batch) {
+            const rec = buildReturnRecord(row);
+            if (!rec.order_id || !rec.return_date) { returnsSkipped++; continue; }
+            if (returnRecs.has(rec.row_hash)) { returnDups++; continue; }
+            returnRecs.set(rec.row_hash, rec);
+            if (!rec.brand) { const k = rec.product_name.slice(0, 60) || rec.sku; unknown[k] = (unknown[k] || 0) + 1; }
+          }
+          rowsSeen += batch.length;
+          job.progress = Math.min(60, Math.round(rowsSeen / 70000 * 60));
+          return;
         }
         db.transaction((b) => {
           for (const row of b) {
-            if (isReturn) {
-              const rec = buildReturnRecord(row);
-              const r = insertReturn.run(rec);
-              if (r.changes > 0) returnsAdded++; else returnsSkipped++;
-            } else {
+            {
               const rec = buildOrderRecord(row);
               if (!rec.amazon_order_id) { ordersSkipped++; continue; }
               if (!rec.brand) { const k = rec.product_name.slice(0, 60) || rec.sku; unknown[k] = (unknown[k] || 0) + 1; }
@@ -985,8 +1033,29 @@ async function processFileAsync(filePath, dataType, uploadedBy, filename, jobId)
         })(batch);
         rowsSeen += batch.length;
         job.progress = Math.min(90, Math.round(rowsSeen / 20000 * 90));
-      }, dataType === 'returns' ? false : undefined);
+      });
       if (isReturn === null) throw new Error('File has no data rows');
+      if (isReturn) {
+        // The returns report is downloaded from the start of the business up to today.
+        // If this file goes back as far as the data already in the app, it is the full
+        // history: replace all returns with it (picks up status/disposition changes, no
+        // leftovers from older formats). A partial file only adds rows that are new.
+        const recs = [...returnRecs.values()];
+        const before = db.prepare('SELECT COUNT(*) AS n, MIN(return_date) AS minD FROM returns WHERE return_date IS NOT NULL AND return_date != \'\'').get();
+        const fileMin = recs.reduce((m, r) => (!m || r.return_date < m ? r.return_date : m), '');
+        const limit = before.minD ? new Date(new Date(before.minD + 'T00:00:00').getTime() + 45 * 86400000).toISOString().slice(0, 10) : '';
+        const fullHistory = !before.n || (fileMin && fileMin <= limit);
+        db.transaction(() => {
+          if (fullHistory) db.prepare('DELETE FROM returns').run();
+          for (const rec of recs) {
+            const r = insertReturn.run(rec);
+            if (r.changes > 0) returnsAdded++; else returnsSkipped++;
+          }
+        })();
+        const after = db.prepare('SELECT COUNT(*) AS n FROM returns').get().n;
+        Object.assign(job, { returnsMode: fullHistory ? 'full' : 'partial', returnsBefore: before.n, returnsAfter: after,
+                             returnsNew: after - before.n, dupsRemoved: returnDups, fileFrom: fileMin });
+      }
       if (!isReturn) {
         const before = db.prepare('SELECT COUNT(*) as n FROM orders').get().n;
         db.prepare(`
@@ -1004,7 +1073,7 @@ async function processFileAsync(filePath, dataType, uploadedBy, filename, jobId)
       const brandFix = runBrandFix();
       job.brandFixed = brandFix.orders + brandFix.returns;
       // Keep only products still without a brand after the fix pass
-      const stillBlank = db.prepare(`SELECT COUNT(*) AS n FROM orders WHERE substr(product_name, 1, 60) = ? AND (brand IS NULL OR brand IN ('', '-', '0', '#N/A', '[object Object]'))`);
+      const stillBlank = db.prepare(`SELECT COUNT(*) AS n FROM ${isReturn ? 'returns' : 'orders'} WHERE substr(product_name, 1, 60) = ? AND (brand IS NULL OR brand IN ('', '-', '0', '#N/A', '[object Object]'))`);
       for (const k of Object.keys(unknown)) { if (!stillBlank.get(k).n) delete unknown[k]; }
       job.unknownBrands = Object.entries(unknown).sort((a, b) => b[1] - a[1]).slice(0, 15)
         .map(([name, count]) => ({ name, count }));
