@@ -95,16 +95,22 @@ db.exec(`CREATE INDEX IF NOT EXISTS idx_orders_gender ON orders(gender)`);
 try { db.exec(`ALTER TABLE orders ADD COLUMN style_name TEXT DEFAULT ''`); } catch(e) {}
 db.exec(`CREATE INDEX IF NOT EXISTS idx_orders_style_name ON orders(brand, style_name)`);
 
+// last_updated: Amazon's "last-updated-date" for the order line. Lets a newer
+// report update an existing order's status (Pending -> Shipped/Cancelled)
+// instead of adding it a second time.
+try { db.exec(`ALTER TABLE orders ADD COLUMN last_updated TEXT DEFAULT ''`); } catch(e) {}
+
 // idx_returns_oid_sku is already created in db.js — no duplicate needed here
 
 // Insert orders
-const insertOrder = db.prepare(`
+const _insertOrderStmt = db.prepare(`
   INSERT OR IGNORE INTO orders
   (identifier, purchase_month, purchase_date, purchase_week, brand, amazon_order_id,
-   order_status, product_name, style_name, sku, asin, item_status, quantity, item_price, item_tax, gender, row_hash)
+   order_status, product_name, style_name, sku, asin, item_status, quantity, item_price, item_tax, gender, last_updated, row_hash)
   VALUES (@identifier, @purchase_month, @purchase_date, @purchase_week, @brand, @amazon_order_id,
-   @order_status, @product_name, @style_name, @sku, @asin, @item_status, @quantity, @item_price, @item_tax, @gender, @row_hash)
+   @order_status, @product_name, @style_name, @sku, @asin, @item_status, @quantity, @item_price, @item_tax, @gender, @last_updated, @row_hash)
 `);
+const insertOrder = { run: rec => _insertOrderStmt.run({ last_updated: '', ...rec }) };
 
 // Insert returns
 const insertReturn = db.prepare(`
@@ -144,6 +150,7 @@ const KNOWN_BRANDS = [
   'Ariat','Xero Shoes','Babolat','Emile Henry',
   'Blenders Eyewear','Big Agnes','Chemex','Barefoot Dreams',
   'Maipo','New Era','Xtratuf',
+  'Vivobarefoot','TUSA','Floafers',
 ].sort((a, b) => b.length - a.length);
 
 // Aliases: non-standard spellings / old names → canonical KNOWN_BRANDS name.
@@ -155,6 +162,8 @@ const BRAND_ALIASES = {
   "z/1 classic":                     "Med Couture",
   "muck boot":                       "Muck",
   "cat footwear":                    "CAT Footwear",
+  "cat":                             "CAT Footwear",
+  "fjällräven":                      "Fjallraven",
   // Ariat fragments — Amazon CSV sometimes stores model/line as brand
   "ariat":                           "Ariat",
   "ariat booker":                    "Ariat",
@@ -561,28 +570,28 @@ function runBrandFix() {
 
   // Pass 1: fill in blank/invalid brands from product_name
   // '[object Object]' = ExcelJS returned a hyperlink cell as an object before fix
+  // Uses the full brand lookup (ASIN history, product name, SKU prefix, new-brand pattern)
+  loadBrandMaps();
   const emptyOrders = db.prepare(`
-    SELECT id, product_name FROM orders
-    WHERE (brand IS NULL OR brand = '' OR brand = '-' OR brand = '0' OR brand = '[object Object]')
-      AND product_name IS NOT NULL AND product_name != ''
+    SELECT id, product_name, asin, sku FROM orders
+    WHERE (brand IS NULL OR brand IN ('', '-', '0', '#N/A', '[object Object]'))
   `).all();
   let fixedOrders = 0;
   db.transaction(() => {
     for (const row of emptyOrders) {
-      const brand = extractBrandFromName(row.product_name);
+      const brand = resolveBrand('', row.product_name, row.asin, row.sku);
       if (brand) { updateOrders.run(brand, row.id); fixedOrders++; }
     }
   })();
 
   const emptyRets = db.prepare(`
-    SELECT id, product_name FROM returns
-    WHERE (brand IS NULL OR brand = '' OR brand = '-' OR brand = '0' OR brand = '[object Object]')
-      AND product_name IS NOT NULL AND product_name != ''
+    SELECT id, product_name, asin, sku FROM returns
+    WHERE (brand IS NULL OR brand IN ('', '-', '0', '#N/A', '[object Object]'))
   `).all();
   let fixedReturns = 0;
   db.transaction(() => {
     for (const row of emptyRets) {
-      const brand = extractBrandFromName(row.product_name);
+      const brand = resolveBrand('', row.product_name, row.asin, row.sku);
       if (brand) { updateRets.run(brand, row.id); fixedReturns++; }
     }
   })();
@@ -655,34 +664,186 @@ function runBrandFix() {
   return { orders: fixedOrders, returns: fixedReturns };
 }
 
+// ─── Brand lookup learned from data already in the app ───────────────────────
+// Raw Amazon reports have no Brand column. Besides reading the brand from the
+// product name, we reuse brands already known for the same ASIN, and the brand
+// most used for the same SKU prefix (e.g. "VION_..." -> Vionic).
+const INVALID_BRANDS = new Set(['', '-', '0', '#N/A', 'N/A', '[object Object]', 'Unknown']);
+let _brandMaps = null;
+function isValidBrand(b) { return b && !INVALID_BRANDS.has(String(b).trim()); }
+function skuPrefix(sku) {
+  const m = String(sku || '').toUpperCase().match(/^([A-Z]{2,8})[_\-]/);
+  return m ? m[1] : '';
+}
+function loadBrandMaps() {
+  const asinCount = {}, prefCount = {};
+  const add = (map, k, b) => { if (!k) return; (map[k] = map[k] || {})[b] = (map[k][b] || 0) + 1; };
+  const rows = db.prepare(`
+    SELECT asin, sku, brand FROM orders  WHERE brand IS NOT NULL AND brand != ''
+    UNION ALL
+    SELECT asin, sku, brand FROM returns WHERE brand IS NOT NULL AND brand != ''
+  `).all();
+  for (const r of rows) {
+    if (!isValidBrand(r.brand)) continue;
+    add(asinCount, r.asin, r.brand);
+    add(prefCount, skuPrefix(r.sku), r.brand);
+  }
+  const top = (counts, minShare, minRows) => {
+    const out = {};
+    for (const [k, c] of Object.entries(counts)) {
+      const tot = Object.values(c).reduce((a, b) => a + b, 0);
+      const [best, n] = Object.entries(c).sort((a, b) => b[1] - a[1])[0];
+      if (tot >= minRows && n / tot >= minShare) out[k] = best;
+    }
+    return out;
+  };
+  _brandMaps = { asin: top(asinCount, 0.5, 1), prefix: top(prefCount, 0.8, 5) };
+  return _brandMaps;
+}
+function resolveBrand(rawBrand, productName, asin, sku) {
+  const raw = String(rawBrand || '').trim();
+  if (isValidBrand(raw)) return canonicalizeBrand(raw);
+  const maps = _brandMaps || loadBrandMaps();
+  const b = maps.asin[String(asin || '').trim()]
+         || extractBrandFromName(productName || '')
+         || aliasAtStart(productName)
+         || maps.prefix[skuPrefix(sku)]
+         || brandBeforeGender(productName)
+         || '';
+  return b ? canonicalizeBrand(b) : '';
+}
+// Product names starting with an alias spelling: "47 Brand MLB..." -> "47", "CAT Mae Botas..." -> "CAT Footwear"
+function aliasAtStart(productName) {
+  const words = String(productName || '').trim().toLowerCase().split(/\s+/);
+  for (let n = Math.min(3, words.length); n >= 1; n--) {
+    const a = BRAND_ALIASES[words.slice(0, n).join(' ')];
+    if (a) return a;
+  }
+  return '';
+}
+
+// New brands not in the list yet: "Vivobarefoot Men's Primus Lite..." -> "Vivobarefoot"
+function brandBeforeGender(productName) {
+  const m = String(productName || '').match(/^([A-Z][\w&.\-]*(?:\s[A-Z][\w&.\-]*)?)\s+(?:Men'?s|Women'?s|Mens|Womens|Unisex|Kids'?|Boys'?|Girls'?|Toddler)\b/);
+  return m ? m[1] : '';
+}
+
+// Amazon sometimes lists the same SKU on two lines of one order (separate order-item-ids).
+// Combine them so units and revenue are counted once per order + SKU, with the full quantity.
+function mergeOrderLines(rows) {
+  const byKey = new Map(), out = [];
+  for (const row of rows) {
+    const k = String(row['amazon-order-id'] || '').trim() + '|' + String(row['sku'] || '').trim();
+    const prev = byKey.get(k);
+    if (!prev || !row['amazon-order-id']) { const copy = { ...row }; byKey.set(k, copy); out.push(copy); continue; }
+    prev['quantity'] = String((parseNum(prev['quantity']) || 0) + (parseNum(row['quantity']) || 0));
+    const p1 = parseNum(prev['item-price']), p2 = parseNum(row['item-price']);
+    if (p1 != null || p2 != null) prev['item-price'] = String((p1 || 0) + (p2 || 0));
+    const t1 = parseNum(prev['item-tax']), t2 = parseNum(row['item-tax']);
+    if (t1 != null || t2 != null) prev['item-tax'] = String((t1 || 0) + (t2 || 0));
+    if (String(row['last-updated-date'] || '') > String(prev['last-updated-date'] || '')) prev['last-updated-date'] = row['last-updated-date'];
+  }
+  return out;
+}
+
 function buildOrderRecord(row) {
   const pd = parseDate(row['Purchase Date2'] || row['purchase-date']);
-  const rawBrand = String(row['Brand'] || '').trim();
   const productName = String(row['product-name'] || '').trim();
-  const brand = canonicalizeBrand(
-    (rawBrand && rawBrand !== '-' && rawBrand !== '0')
-      ? rawBrand
-      : (extractBrandFromName(productName) || rawBrand)
-  );
+  const orderId = String(row['amazon-order-id'] || '').trim();
+  const asin = String(row['asin'] || '').trim();
+  const sku = String(row['sku'] || '').trim();
+  const brand = resolveBrand(row['Brand'], productName, asin, sku);
+  // Raw Amazon report: build the same Identifier / Purchase Month the Excel file adds
+  const identifier = String(row['Identifier'] || row['Duplicate Id'] || '').trim() || (orderId + asin);
+  const pdObj = pd && /^\d{4}-\d{2}-\d{2}$/.test(pd) ? new Date(pd + 'T00:00:00') : null;
+  const purchaseMonth = String(row['Purchase Month'] || '').trim()
+    || (pdObj ? pdObj.toLocaleString('en-US', { month: 'long' }) + '-' + pdObj.getFullYear() : '');
   return {
-    identifier: String(row['Identifier'] || row['Duplicate Id'] || '').trim(),
-    purchase_month: String(row['Purchase Month'] || '').trim(),
+    identifier,
+    purchase_month: purchaseMonth,
     purchase_date: pd,
     purchase_week: getWeek(pd),
     brand,
-    amazon_order_id: String(row['amazon-order-id'] || '').trim(),
+    amazon_order_id: orderId,
     order_status: String(row['order-status'] || '').trim(),
     product_name: productName,
     style_name: extractStyleName(productName, brand),
-    sku: String(row['sku'] || '').trim(),
-    asin: String(row['asin'] || '').trim(),
+    sku,
+    asin,
     item_status: String(row['item-status'] || '').trim(),
     quantity: parseNum(row['quantity']) || 0,
     item_price: parseNum(row['item-price']),
     item_tax: parseNum(row['item-tax']),
     gender: inferGender('', productName),
-    row_hash: hash(row['Identifier'] || row['Duplicate Id'] || '', row['asin'] || '', row['purchase-date'] || row['Purchase Date2'] || '', row['item-price'] || ''),
+    last_updated: String(row['last-updated-date'] || '').trim(),
+    row_hash: hash(identifier, asin, row['purchase-date'] || row['Purchase Date2'] || '', row['item-price'] || ''),
   };
+}
+
+// Insert a new order line, or update the existing line for the same order + SKU
+// when this file has a newer "last-updated-date" (e.g. Pending -> Shipped).
+const findOrder = db.prepare(`SELECT id, last_updated, order_status, quantity, item_price FROM orders WHERE amazon_order_id = ? AND sku = ? ORDER BY id LIMIT 1`);
+const updateOrder = db.prepare(`
+  UPDATE orders SET order_status = @order_status, item_status = @item_status, quantity = @quantity,
+    item_price = COALESCE(@item_price, item_price), item_tax = COALESCE(@item_tax, item_tax),
+    last_updated = @last_updated,
+    brand = CASE WHEN brand IS NULL OR brand IN ('', '-', '0', '#N/A', '[object Object]') THEN @brand ELSE brand END
+  WHERE id = @id`);
+function upsertOrder(rec) {
+  const existing = rec.amazon_order_id ? findOrder.get(rec.amazon_order_id, rec.sku) : null;
+  if (!existing) {
+    const r = insertOrder.run(rec);
+    return r.changes > 0 ? 'added' : 'skipped';
+  }
+  const newer = rec.last_updated && (!existing.last_updated || rec.last_updated >= existing.last_updated);
+  const changed = existing.order_status !== rec.order_status || existing.quantity !== rec.quantity
+    || (rec.item_price != null && existing.item_price !== rec.item_price);
+  if (newer && (changed || existing.last_updated !== rec.last_updated)) {
+    updateOrder.run({ ...rec, id: existing.id });
+    return changed ? 'updated' : 'skipped';
+  }
+  return 'skipped';
+}
+
+// Read a tab-delimited (Amazon .txt report) or comma-delimited text file in batches.
+// Order files have same-SKU lines of one order combined first (see mergeOrderLines).
+function processTextFileBatched(filePath, batchSize, batchCallback, isOrderFile) {
+  let text = fs.readFileSync(filePath, 'utf8');
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  const firstLine = text.slice(0, text.indexOf('\n') === -1 ? text.length : text.indexOf('\n'));
+  let rows;
+  if (firstLine.includes('\t')) {
+    const lines = text.split(/\r?\n/);
+    const headers = lines[0].split('\t').map(h => h.trim());
+    rows = [];
+    for (let i = 1; i < lines.length; i++) {
+      if (!lines[i].trim()) continue;
+      const cells = lines[i].split('\t');
+      const obj = {};
+      headers.forEach((h, j) => { obj[h] = (cells[j] || '').trim(); });
+      rows.push(obj);
+    }
+  } else {
+    const wb = XLSX.read(text, { type: 'string', raw: true });
+    rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '', raw: false });
+  }
+  const readCount = rows.length;
+  const cols = Object.keys(rows[0] || {}).map(k => k.toLowerCase());
+  const looksLikeOrders = cols.includes('amazon-order-id') && !cols.includes('return-date');
+  if (isOrderFile !== false && looksLikeOrders) rows = mergeOrderLines(rows);
+  rows.readCount = readCount;
+  for (let i = 0; i < rows.length; i += batchSize) batchCallback(rows.slice(i, i + batchSize));
+  return readCount;
+}
+
+function isSpreadsheetFile(filePath) {
+  const fd = fs.openSync(filePath, 'r');
+  const buf = Buffer.alloc(4);
+  fs.readSync(fd, buf, 0, 4, 0);
+  fs.closeSync(fd);
+  const zip = buf[0] === 0x50 && buf[1] === 0x4B;                                         // .xlsx
+  const ole = buf[0] === 0xD0 && buf[1] === 0xCF && buf[2] === 0x11 && buf[3] === 0xE0;  // .xls
+  return zip || ole;
 }
 
 function buildReturnRecord(row) {
@@ -710,7 +871,8 @@ function buildReturnRecord(row) {
     reason,
     status:             String(row['Status'] || row['status'] || '').trim(),
     gender:             inferGender(row['Gender'] || row['gender'] || '', row['Product Name'] || row['product-name'] || ''),
-    brand:              canonicalizeBrand(String(row['Brand'] || row['brand'] || '').trim()),
+    brand:              resolveBrand(row['Brand'] || row['brand'], row['Product Name'] || row['product-name'],
+                                     row['ASIN'] || row['asin'], row['SKU'] || row['sku']),
     customer_comments:  String(row['Customer-comments'] || row['customer-comments'] || '').trim(),
     row_hash:           hash(String(row['Order ID'] || row['order-id'] || '').trim(), String(row['ASIN'] || row['asin'] || '').trim(), rd || '', reason),
   };
@@ -793,6 +955,70 @@ function processSheetBatched(filePath, sheetName, batchSize, batchCallback) {
 async function processFileAsync(filePath, dataType, uploadedBy, filename, jobId) {
   const job = jobs[jobId];
   try {
+    loadBrandMaps(); // refresh ASIN / SKU-prefix brand lookups from current data
+
+    // Raw Amazon report (.txt / .tsv / .csv): no cleaning in Excel needed
+    if (!isSpreadsheetFile(filePath)) {
+      let ordersAdded = 0, ordersUpdated = 0, ordersSkipped = 0, returnsAdded = 0, returnsSkipped = 0;
+      let isReturn = dataType === 'returns' ? true : dataType === 'orders' ? false : null;
+      const unknown = {};
+      let rowsSeen = 0;
+      const total = processTextFileBatched(filePath, 3000, (batch) => {
+        if (isReturn === null) {
+          const cols = Object.keys(batch[0] || {}).map(k => k.toLowerCase());
+          isReturn = cols.includes('return-date') || cols.includes('detailed-disposition');
+        }
+        db.transaction((b) => {
+          for (const row of b) {
+            if (isReturn) {
+              const rec = buildReturnRecord(row);
+              const r = insertReturn.run(rec);
+              if (r.changes > 0) returnsAdded++; else returnsSkipped++;
+            } else {
+              const rec = buildOrderRecord(row);
+              if (!rec.amazon_order_id) { ordersSkipped++; continue; }
+              if (!rec.brand) { const k = rec.product_name.slice(0, 60) || rec.sku; unknown[k] = (unknown[k] || 0) + 1; }
+              const res = upsertOrder(rec);
+              if (res === 'added') ordersAdded++; else if (res === 'updated') ordersUpdated++; else ordersSkipped++;
+            }
+          }
+        })(batch);
+        rowsSeen += batch.length;
+        job.progress = Math.min(90, Math.round(rowsSeen / 20000 * 90));
+      }, dataType === 'returns' ? false : undefined);
+      if (isReturn === null) throw new Error('File has no data rows');
+      if (!isReturn) {
+        const before = db.prepare('SELECT COUNT(*) as n FROM orders').get().n;
+        db.prepare(`
+          DELETE FROM orders WHERE id NOT IN (
+            SELECT id FROM (
+              SELECT id, ROW_NUMBER() OVER (
+                PARTITION BY amazon_order_id, sku
+                ORDER BY CASE WHEN last_updated != '' THEN 0 ELSE 1 END, last_updated DESC,
+                         CASE WHEN item_price IS NOT NULL AND item_price != 0 THEN 0 ELSE 1 END, id ASC
+              ) AS rn FROM orders
+            ) ranked WHERE rn = 1
+          )`).run();
+        job.dupsRemoved = before - db.prepare('SELECT COUNT(*) as n FROM orders').get().n;
+      }
+      const brandFix = runBrandFix();
+      job.brandFixed = brandFix.orders + brandFix.returns;
+      // Keep only products still without a brand after the fix pass
+      const stillBlank = db.prepare(`SELECT COUNT(*) AS n FROM orders WHERE substr(product_name, 1, 60) = ? AND (brand IS NULL OR brand IN ('', '-', '0', '#N/A', '[object Object]'))`);
+      for (const k of Object.keys(unknown)) { if (!stillBlank.get(k).n) delete unknown[k]; }
+      job.unknownBrands = Object.entries(unknown).sort((a, b) => b[1] - a[1]).slice(0, 15)
+        .map(([name, count]) => ({ name, count }));
+      job.unknownBrandRows = Object.values(unknown).reduce((a, b) => a + b, 0);
+      db.prepare('INSERT OR IGNORE INTO upload_log (filename, file_hash, type, rows_added, rows_skipped, uploaded_by) VALUES (?,?,?,?,?,?)')
+        .run(filename, fileHash(filePath), isReturn ? 'returns' : 'orders', ordersAdded + returnsAdded, ordersSkipped + returnsSkipped, uploadedBy);
+      invalidateFiltersCache(); invalidatePeriodStatsCache();
+      backfillReturnGender(); backfillOrderGender(); backfillStyleName();
+      Object.assign(job, { status: 'done', progress: 100, rowsRead: total, ordersAdded, ordersUpdated, ordersSkipped, returnsAdded, returnsSkipped });
+      console.log(`[${jobId}] text file done — rows=${total} orders +${ordersAdded} ~${ordersUpdated} returns +${returnsAdded} unknownBrand=${job.unknownBrandRows}`);
+      setTimeout(() => { delete jobs[jobId]; }, 60 * 60 * 1000);
+      return;
+    }
+
     // Step 1: peek at sheet names only (very fast — no cell data read)
     let sheetNames;
     try {
@@ -817,8 +1043,8 @@ async function processFileAsync(filePath, dataType, uploadedBy, filename, jobId)
       const total = await processSheetBatched(filePath, sheetName, BATCH, (batch) => {
         db.transaction((b) => {
           for (const row of b) {
-            const r = insertOrder.run(buildOrderRecord(row));
-            if (r.changes > 0) ordersAdded++; else ordersSkipped++;
+            const res = upsertOrder(buildOrderRecord(row));
+            if (res === 'added') ordersAdded++; else if (res === 'updated') job.ordersUpdated = (job.ordersUpdated || 0) + 1; else ordersSkipped++;
           }
         })(batch);
         rowsSeen += batch.length;

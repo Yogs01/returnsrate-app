@@ -60,7 +60,7 @@
             <input type="file" id="ordersInput" accept=".xlsx,.xls,.csv,.txt,.tsv" style="display:none" onchange="handleFile('orders', this.files[0])" />
             <svg width="36" height="36" fill="none" stroke="#FF9900" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"/></svg>
             <div class="upload-title" id="ordersDrop">Drop orders file or click to browse</div>
-            <div class="upload-sub">File with "All Orders Raw" sheet · .xlsx</div>
+            <div class="upload-sub">Amazon orders report as downloaded (.txt) · or Excel with "All Orders Raw" sheet</div>
           </div>
           <div id="ordersInfo" style="display:none;margin-top:12px;padding:10px 12px;background:#fff8ee;border-radius:8px;font-size:13px">
             <div id="ordersFileName" style="font-weight:600;margin-bottom:2px"></div>
@@ -86,8 +86,8 @@
           <div class="instruction-step">
             <div class="step-num" style="background:#FF9900">2</div>
             <div class="step-content">
-              <div class="step-title">Download as .xlsx and upload here</div>
-              <div class="step-desc">Must contain an "All Orders Raw" sheet. Duplicates are skipped automatically.</div>
+              <div class="step-title">Upload the .txt file as is</div>
+              <div class="step-desc">No Excel cleanup needed. The app adds the month and brand, skips orders it already has, and updates orders whose status changed (e.g. Pending → Shipped or Cancelled).</div>
             </div>
           </div>
         </div>
@@ -261,8 +261,11 @@ async function pollJob(type, jobId, mode) {
           document.getElementById(type + 'Alert').innerHTML = `
             <div class="alert alert-success">
               ${modeLabel} <strong>${type === 'orders' ? 'Orders' : 'Returns'}!</strong><br>
-              <strong>${(added||0).toLocaleString()}</strong> rows added · ${(skipped||0).toLocaleString()} skipped
+              <strong>${(added||0).toLocaleString()}</strong> rows added
+              ${type === 'orders' && job.ordersUpdated ? ` · <strong>${job.ordersUpdated.toLocaleString()}</strong> status updates` : ''}
+              · ${(skipped||0).toLocaleString()} already up to date
               ${job.dupsRemoved > 0 ? ` · ${job.dupsRemoved.toLocaleString()} duplicates removed` : ''}
+              ${job.unknownBrandRows > 0 ? `<div style="margin-top:8px;color:#9a5b00">⚠️ ${job.unknownBrandRows.toLocaleString()} order rows have no brand detected. Top products:<br>${job.unknownBrands.map(u => `• ${u.name} (${u.count})`).join('<br>')}</div>` : ''}
               <a href="index.html" style="color:var(--green);font-weight:600;margin-left:8px">View Dashboard →</a>
             </div>`;
           files[type] = null;
